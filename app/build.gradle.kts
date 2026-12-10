@@ -16,7 +16,7 @@ android {
         // El workflow pone el número de compilación.
         val numero = (System.getenv("NUMERO") ?: "1").toInt()
         versionCode = numero
-        versionName = "1.1-$numero"
+        versionName = "2.0-$numero"
         // Solo 64 bits ARM (el Redmagic); la librería de WebP se compila con el NDK.
         ndk { abiFilters += "arm64-v8a" }
     }
