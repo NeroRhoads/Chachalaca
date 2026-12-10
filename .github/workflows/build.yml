@@ -59,6 +59,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v1.1-${NUMERO}" Chachalaca.apk \
-            --title "Chachalaca 1.1-${NUMERO}" \
+          gh release create "v2.0-${NUMERO}" Chachalaca.apk \
+            --title "Chachalaca 2.0-${NUMERO}" \
             --notes "Compilación ${NUMERO}. Instala Chachalaca.apk encima de la anterior (se conservan los ajustes)."
