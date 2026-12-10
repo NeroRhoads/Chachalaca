@@ -28,9 +28,11 @@ import kotlin.math.min
 /** Encuadre de la imagen dentro del cuadro: zoom relativo a "imagen completa" y desplazamiento en fracciones del cuadro. */
 class Encuadre(var zoom: Float = 1f, var ox: Float = 0f, var oy: Float = 0f)
 
-/** Imagen fija o GIF animado elegido por el usuario. */
-class Fuente private constructor(val fija: Bitmap?, val gif: ByteArray?, val ancho: Int, val alto: Int) {
-    val esGif: Boolean get() = gif != null
+/** Imagen fija, GIF animado o WebP animado (stickers de WhatsApp) elegido por el usuario. */
+class Fuente private constructor(
+    val fija: Bitmap?, val gif: ByteArray?, val webp: ByteArray?, val ancho: Int, val alto: Int
+) {
+    val animada: Boolean get() = gif != null || webp != null
 
     /** Zoom con el que la imagen llena todo el cuadro (recorte al centro). */
     val zoomCubrir: Float get() = max(ancho, alto).toFloat() / min(ancho, alto).toFloat()
@@ -38,13 +40,23 @@ class Fuente private constructor(val fija: Bitmap?, val gif: ByteArray?, val anc
     val zoomMax: Float get() = zoomCubrir * 4f
 
     /** Devuelve un objeto que entrega el cuadro para cada momento (en ms). */
-    fun reproductor(): Reproductor = if (gif != null) ReproductorGif(gif) else ReproductorFijo(fija!!)
+    fun reproductor(): Reproductor = when {
+        gif != null -> ReproductorGif(gif)
+        webp != null -> ReproductorWebp(webp)
+        else -> ReproductorFijo(fija!!)
+    }
 
     companion object {
-        fun deImagen(bmp: Bitmap) = Fuente(bmp, null, bmp.width, bmp.height)
+        fun deImagen(bmp: Bitmap) = Fuente(bmp, null, null, bmp.width, bmp.height)
         fun deGif(bytes: ByteArray): Fuente {
             val d = GifDecoder(bytes)
-            return Fuente(null, bytes, d.width, d.height)
+            return Fuente(null, bytes, null, d.width, d.height)
+        }
+        fun deWebpAnimado(bytes: ByteArray): Fuente {
+            val d = WebpAnimado(bytes)
+            val f = Fuente(null, null, bytes, d.width, d.height)
+            d.close()
+            return f
         }
     }
 }
@@ -92,6 +104,33 @@ class ReproductorGif(bytes: ByteArray) : Reproductor {
     }
 
     override val siguienteCambioMs: Long get() = (fin - ultimoT).coerceAtLeast(10).toLong()
+}
+
+class ReproductorWebp(bytes: ByteArray) : Reproductor {
+    private val dec = WebpAnimado(bytes)
+    private val bmp: Bitmap = Bitmap.createBitmap(dec.width, dec.height, Bitmap.Config.ARGB_8888)
+    private var listo = false
+    private var ultimoT = 0
+
+    override fun cuadro(tMs: Long): Bitmap {
+        val t = (tMs % dec.totalDurationMs).toInt()
+        ultimoT = t
+        var cambio = false
+        if (!listo || t < dec.inicioCuadroMs) {
+            dec.reset()
+            dec.next()
+            listo = true
+            cambio = true
+        }
+        while (t >= dec.finCuadroMs && dec.finCuadroMs < dec.totalDurationMs) {
+            dec.next()
+            cambio = true
+        }
+        if (cambio) bmp.setPixels(dec.pixels, 0, dec.width, 0, 0, dec.width, dec.height)
+        return bmp
+    }
+
+    override val siguienteCambioMs: Long get() = (dec.finCuadroMs - ultimoT).coerceAtLeast(10).toLong()
 }
 
 object Dibujo {
@@ -453,13 +492,13 @@ class StickerEncoder(private val ctx: Context) {
 
     private fun mezclar(
         salida: File,
-        videoFmt: MediaFormat, video: List<Muestra>,
+        videoFmt: MediaFormat?, video: List<Muestra>,
         audioFmt: MediaFormat, audio: List<Muestra>
     ) {
         salida.delete()
         val mux = MediaMuxer(salida.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         try {
-            val pv = mux.addTrack(videoFmt)
+            val pv = if (videoFmt != null) mux.addTrack(videoFmt) else -1
             val pa = mux.addTrack(audioFmt)
             mux.start()
             val info = MediaCodec.BufferInfo()
@@ -474,6 +513,33 @@ class StickerEncoder(private val ctx: Context) {
         } finally {
             mux.release()
         }
+    }
+
+    /** Solo el recorte de sonido, como M4A (AAC). Devuelve la duración en ms. */
+    fun crearAudio(audio: File, inicioMs: Long, duracionMs: Long, salida: File): Long {
+        val pcm = decodificarAudio(audio, inicioMs, duracionMs)
+        if (pcm.cuadros < pcm.tasa / 10) throw Exception("No se pudo leer el sonido (¿formato no compatible?)")
+        val (fmt, muestras) = codificarAac(pcm)
+        mezclar(salida, null, emptyList(), fmt, muestras)
+        return pcm.duracionUs / 1000
+    }
+
+    /** Copia un sonido a Música/Chachalaca. */
+    fun guardarSonido(archivo: File, nombre: String, mime: String): Uri {
+        val valores = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, nombre)
+            put(MediaStore.Audio.Media.MIME_TYPE, mime)
+            put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Chachalaca")
+            put(MediaStore.Audio.Media.IS_PENDING, 1)
+        }
+        val cr = ctx.contentResolver
+        val uri = cr.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), valores)
+            ?: throw Exception("No se pudo guardar en Música")
+        cr.openOutputStream(uri)!!.use { out -> archivo.inputStream().use { it.copyTo(out) } }
+        valores.clear()
+        valores.put(MediaStore.Audio.Media.IS_PENDING, 0)
+        cr.update(uri, valores, null, null)
+        return uri
     }
 
     /** Copia el MP4 a la galería (Películas/Chachalaca) y devuelve su dirección. */

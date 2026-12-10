@@ -56,6 +56,7 @@ class MainActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("chachalaca", Context.MODE_PRIVATE) }
+    private val stickers by lazy { StickersWhatsApp(this) { cargarImagen(it) } }
 
     // estado
     private var fuente: Fuente? = null
@@ -85,6 +86,7 @@ class MainActivity : Activity() {
     private lateinit var btnGrabar: Button
     private lateinit var btnMyInstants: Button
     private lateinit var btnEscuchar: Button
+    private lateinit var btnGuardarSonido: Button
     private lateinit var btnCrear: Button
     private lateinit var progreso: ProgressBar
     private lateinit var txtEstado: TextView
@@ -170,7 +172,7 @@ class MainActivity : Activity() {
 
         // 1. Imagen
         col.addView(titulo("1. Imagen o GIF"))
-        col.addView(boton("Elegir imagen o GIF") { elegirImagen() })
+        col.addView(fila(boton("Imagen o GIF") { elegirImagen() }, boton("Stickers de WhatsApp") { stickers.abrir() }))
         recorte = CropView(this)
         col.addView(recorte, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         col.addView(texto("Pellizca para acercar, arrastra para mover. Doble toque: llenar el cuadro.", 13f).apply { setPadding(0, dp(4), 0, 0) })
@@ -196,7 +198,8 @@ class MainActivity : Activity() {
         col.addView(txtInicio); col.addView(barraInicio)
         col.addView(txtDur); col.addView(barraDur)
         btnEscuchar = boton("▶ Escuchar recorte") { alternarEscucha() }
-        col.addView(btnEscuchar)
+        btnGuardarSonido = boton("💾 Guardar sonido") { guardarSonido() }
+        col.addView(fila(btnEscuchar, btnGuardarSonido))
         barraInicio.setOnSeekBarChangeListener(cambio { p -> inicioMs = p * 100L; actualizarTextosAudio() })
         barraDur.setOnSeekBarChangeListener(cambio { p ->
             durMs = MIN_AUDIO_MS + p * 100L
@@ -299,7 +302,10 @@ class MainActivity : Activity() {
             try {
                 val archivo = copiarACache(uri, "imagen_entrada", 40L * 1024 * 1024)
                 val bytes = archivo.readBytes()
-                val f = if (GifDecoder.isGif(bytes)) Fuente.deGif(bytes) else {
+                val webpAnimado = try {
+                    if (WebpAnimado.esAnimado(bytes)) Fuente.deWebpAnimado(bytes) else null
+                } catch (_: Throwable) { null } // si libwebp falla, se usa el primer cuadro
+                val f = if (GifDecoder.isGif(bytes)) Fuente.deGif(bytes) else webpAnimado ?: run {
                     val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(archivo)) { d, info, _ ->
                         d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                         val lado = max(info.size.width, info.size.height)
@@ -405,7 +411,7 @@ class MainActivity : Activity() {
 
     private fun actualizarAudioUi() {
         val hay = audio != null
-        barraInicio.isEnabled = hay; barraDur.isEnabled = hay; btnEscuchar.isEnabled = hay
+        barraInicio.isEnabled = hay; barraDur.isEnabled = hay; btnEscuchar.isEnabled = hay; btnGuardarSonido.isEnabled = hay
         if (!hay) {
             txtAudio.text = "Sin sonido elegido"
             barraDur.max = 1; barraDur.progress = 0
@@ -458,6 +464,54 @@ class MainActivity : Activity() {
         reproductor?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
         reproductor = null
         if (::btnEscuchar.isInitialized) btnEscuchar.text = "▶ Escuchar recorte"
+    }
+
+    // ---------------- Guardar el sonido en Música ----------------
+
+    private fun nombreArchivo(t: String) =
+        t.replace(Regex("[^\\p{L}\\p{N} ._-]"), " ").replace(Regex("\\s+"), " ").trim().take(60).ifEmpty { "sonido" }
+
+    private fun guardarSonido() {
+        val a = audio ?: return
+        val opciones = arrayOf(
+            "Solo el recorte (${segundos(inicioMs)} a ${segundos(inicioMs + durMs)}) — recomendado, M4A",
+            "Completo (archivo original, ${segundos(audioDurMs)})"
+        )
+        AlertDialog.Builder(this).setTitle("Guardar sonido en Música/Chachalaca")
+            .setItems(opciones) { _, k -> guardarSonido(a, k == 0) }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun guardarSonido(a: File, recorte: Boolean) {
+        val titulo = nombreArchivo(audioTitulo.replace(Regex("\\.(mp3|m4a|mp4|aac|wav|ogg|opus|flac|amr|3gp)$", RegexOption.IGNORE_CASE), ""))
+        val ini = inicioMs
+        val dur = durMs
+        val d = esperando("Guardando sonido…")
+        Thread {
+            try {
+                val cod = StickerEncoder(this)
+                if (recorte) {
+                    val salida = File(cacheDir, "sticker_sonido.m4a")
+                    cod.crearAudio(a, ini, dur, salida)
+                    cod.guardarSonido(salida, "$titulo (recorte).m4a", "audio/mp4")
+                } else {
+                    val r = MediaMetadataRetriever()
+                    val mime = try { r.setDataSource(a.absolutePath); r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) }
+                        catch (_: Exception) { null } finally { r.release() }
+                    val tipo = mime ?: "audio/mpeg"
+                    val ext = when (tipo) {
+                        "audio/mpeg" -> "mp3"; "audio/mp4", "audio/m4a", "audio/aac", "audio/x-m4a" -> "m4a"
+                        "audio/ogg" -> "ogg"; "audio/wav", "audio/x-wav", "audio/vnd.wave" -> "wav"
+                        else -> android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(tipo) ?: "mp3"
+                    }
+                    cod.guardarSonido(a, "$titulo.$ext", tipo)
+                }
+                ui.post { d.dismiss(); aviso("Guardado en Música/Chachalaca") }
+            } catch (e: Throwable) {
+                ui.post { d.dismiss(); aviso("No se pudo guardar: ${e.message ?: e.javaClass.simpleName}") }
+            }
+        }.start()
     }
 
     // ---------------- Grabar con el micrófono ----------------
@@ -704,6 +758,7 @@ class MainActivity : Activity() {
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
+            StickersWhatsApp.PEDIR_CARPETA -> stickers.carpetaElegida(uri)
             PEDIR_IMAGEN -> cargarImagen(uri)
             PEDIR_AUDIO -> cargarAudio(uri)
         }
