@@ -28,18 +28,30 @@ import kotlin.math.min
 /** Encuadre de la imagen dentro del cuadro: zoom relativo a "imagen completa" y desplazamiento en fracciones del cuadro. */
 class Encuadre(var zoom: Float = 1f, var ox: Float = 0f, var oy: Float = 0f)
 
-/** Imagen fija, GIF animado o WebP animado (stickers de WhatsApp) elegido por el usuario. */
+/** Muestra ya codificada (para el MP4). */
+internal class Muestra(val datos: ByteArray, val ptsUs: Long, val flags: Int)
+
+/** De dónde se lee un sonido o video: archivo propio o dirección de otra app. */
+class Origen(val archivo: File? = null, val uri: Uri? = null) {
+    fun abrir(ex: MediaExtractor, ctx: Context) {
+        if (archivo != null) ex.setDataSource(archivo.absolutePath) else ex.setDataSource(ctx, uri!!, null)
+    }
+}
+
+/** Imagen fija, GIF animado, WebP animado (stickers de WhatsApp) o video elegido por el usuario. */
 class Fuente private constructor(
-    val fija: Bitmap?, val gif: ByteArray?, val webp: ByteArray?, val ancho: Int, val alto: Int
+    val fija: Bitmap?, val gif: ByteArray?, val webp: ByteArray?, val ancho: Int, val alto: Int,
+    val video: Uri? = null, val rotacion: Int = 0, val duracionMs: Long = 0, val tieneAudio: Boolean = false
 ) {
     val animada: Boolean get() = gif != null || webp != null
+    val esVideo: Boolean get() = video != null
 
     /** Zoom con el que la imagen llena todo el cuadro (recorte al centro). */
     val zoomCubrir: Float get() = max(ancho, alto).toFloat() / min(ancho, alto).toFloat()
     val zoomMin: Float get() = 0.5f
     val zoomMax: Float get() = zoomCubrir * 4f
 
-    /** Devuelve un objeto que entrega el cuadro para cada momento (en ms). */
+    /** Devuelve un objeto que entrega el cuadro para cada momento (en ms). En video: el cuadro de vista previa. */
     fun reproductor(): Reproductor = when {
         gif != null -> ReproductorGif(gif)
         webp != null -> ReproductorWebp(webp)
@@ -58,6 +70,9 @@ class Fuente private constructor(
             d.close()
             return f
         }
+        /** ancho/alto ya girados (como se ve el video). */
+        fun deVideo(uri: Uri, cuadro: Bitmap, ancho: Int, alto: Int, rotacion: Int, duracionMs: Long, tieneAudio: Boolean) =
+            Fuente(cuadro, null, null, ancho, alto, uri, rotacion, duracionMs, tieneAudio)
     }
 }
 
@@ -163,38 +178,50 @@ class StickerEncoder(private val ctx: Context) {
         private val TASAS_AAC = intArrayOf(8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
     }
 
-    private class Muestra(val datos: ByteArray, val ptsUs: Long, val flags: Int)
     private class Pcm(val datos: ShortArray, val tasa: Int, val canales: Int) {
         val cuadros: Int get() = datos.size / canales
         val duracionUs: Long get() = cuadros * 1_000_000L / tasa
     }
 
     /**
+     * Imagen/GIF/WebP: la duración la marca el sonido (obligatorio).
+     * Video: la duración la marca el clip; el sonido es opcional (original, otro o ninguno).
      * @param progreso de 0 a 1
      * @return duración final en ms
      */
     fun crear(
         fuente: Fuente, enc: Encuadre, fondo: Int,
-        audio: File, inicioMs: Long, duracionMs: Long,
+        audio: Origen?, audioInicioMs: Long, duracionMs: Long, clipInicioMs: Long,
         salida: File, progreso: (Float) -> Unit
     ): Long {
         progreso(0f)
-        val pcm = decodificarAudio(audio, inicioMs, duracionMs)
-        if (pcm.cuadros < pcm.tasa / 10) throw Exception("No se pudo leer el sonido (¿formato no compatible?)")
+        val pcm = audio?.let { decodificarAudio(it, audioInicioMs, duracionMs) }
+        if (pcm != null && pcm.cuadros < pcm.tasa / 10) throw Exception("No se pudo leer el sonido (¿formato no compatible?)")
+        if (pcm == null && !fuente.esVideo) throw Exception("Falta el sonido")
         progreso(0.08f)
-        val (audioFmt, audioMuestras) = codificarAac(pcm)
+        val aac = pcm?.let { codificarAac(it) }
         progreso(0.15f)
-        val (videoFmt, videoMuestras) = codificarVideo(fuente, enc, fondo, pcm.duracionUs) { p -> progreso(0.15f + p * 0.8f) }
-        mezclar(salida, videoFmt, videoMuestras, audioFmt, audioMuestras)
+        val totalUs: Long
+        val (videoFmt, videoMuestras) = if (fuente.esVideo) {
+            totalUs = duracionMs * 1000
+            ClipVideo(ctx).codificar(
+                Origen(uri = fuente.video), fuente.rotacion, fuente.ancho, fuente.alto,
+                enc, fondo, clipInicioMs * 1000, totalUs
+            ) { p -> progreso(0.15f + p * 0.8f) }
+        } else {
+            totalUs = pcm!!.duracionUs
+            codificarVideo(fuente, enc, fondo, totalUs) { p -> progreso(0.15f + p * 0.8f) }
+        }
+        mezclar(salida, videoFmt, videoMuestras, aac?.first, aac?.second ?: emptyList())
         progreso(1f)
-        return pcm.duracionUs / 1000
+        return totalUs / 1000
     }
 
     // ---------- Audio: decodificar a PCM ----------
 
-    private fun decodificarAudio(archivo: File, inicioMs: Long, duracionMs: Long): Pcm {
+    private fun decodificarAudio(origen: Origen, inicioMs: Long, duracionMs: Long): Pcm {
         val ex = MediaExtractor()
-        ex.setDataSource(archivo.absolutePath)
+        origen.abrir(ex, ctx)
         var pista = -1
         for (i in 0 until ex.trackCount) {
             val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
@@ -493,13 +520,13 @@ class StickerEncoder(private val ctx: Context) {
     private fun mezclar(
         salida: File,
         videoFmt: MediaFormat?, video: List<Muestra>,
-        audioFmt: MediaFormat, audio: List<Muestra>
+        audioFmt: MediaFormat?, audio: List<Muestra>
     ) {
         salida.delete()
         val mux = MediaMuxer(salida.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         try {
             val pv = if (videoFmt != null) mux.addTrack(videoFmt) else -1
-            val pa = mux.addTrack(audioFmt)
+            val pa = if (audioFmt != null) mux.addTrack(audioFmt) else -1
             mux.start()
             val info = MediaCodec.BufferInfo()
             var iv = 0; var ia = 0
@@ -517,7 +544,7 @@ class StickerEncoder(private val ctx: Context) {
 
     /** Solo el recorte de sonido, como M4A (AAC). Devuelve la duración en ms. */
     fun crearAudio(audio: File, inicioMs: Long, duracionMs: Long, salida: File): Long {
-        val pcm = decodificarAudio(audio, inicioMs, duracionMs)
+        val pcm = decodificarAudio(Origen(archivo = audio), inicioMs, duracionMs)
         if (pcm.cuadros < pcm.tasa / 10) throw Exception("No se pudo leer el sonido (¿formato no compatible?)")
         val (fmt, muestras) = codificarAac(pcm)
         mezclar(salida, null, emptyList(), fmt, muestras)

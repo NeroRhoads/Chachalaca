@@ -4,12 +4,16 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
@@ -17,6 +21,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -48,6 +53,12 @@ class MainActivity : Activity() {
         private const val PEDIR_IMAGEN = 1
         private const val PEDIR_AUDIO = 2
         private const val PERMISO_MIC = 3
+        private const val PEDIR_VIDEO = 5
+        private const val PEDIR_CAMARA = 6
+        private const val MAX_CLIP_MS = 5_000L
+        private const val MODO_ORIGINAL = 0
+        private const val MODO_OTRO = 1
+        private const val MODO_SIN = 2
         private const val MAX_AUDIO_MS = 10_000L
         private const val MIN_AUDIO_MS = 500L
         private const val MAX_GRABACION_MS = 30_000
@@ -74,6 +85,12 @@ class MainActivity : Activity() {
     private var reproductor: MediaPlayer? = null
     private var creando = false
     private var resultado: Uri? = null
+    private var clipInicioMs = 0L
+    private var clipDurMs = 0L
+    private var modo = MODO_ORIGINAL
+    private var uriCamara: Uri? = null
+    private var btnSonando: Button? = null
+    private var textoSonando = ""
 
     // vistas
     private lateinit var recorte: CropView
@@ -87,6 +104,17 @@ class MainActivity : Activity() {
     private lateinit var btnMyInstants: Button
     private lateinit var btnEscuchar: Button
     private lateinit var btnGuardarSonido: Button
+    private lateinit var bloqueVideo: LinearLayout
+    private lateinit var txtClipInicio: TextView
+    private lateinit var txtClipDur: TextView
+    private lateinit var barraClipInicio: SeekBar
+    private lateinit var barraClipDur: SeekBar
+    private lateinit var btnEscucharClip: Button
+    private lateinit var filaModo: LinearLayout
+    private lateinit var btnModo: List<Button>
+    private lateinit var txtModo: TextView
+    private lateinit var bloqueSonido: LinearLayout
+    private lateinit var filaDur: LinearLayout
     private lateinit var btnCrear: Button
     private lateinit var progreso: ProgressBar
     private lateinit var txtEstado: TextView
@@ -170,13 +198,41 @@ class MainActivity : Activity() {
         col.addView(cabecera)
         col.addView(texto("Stickers con sonido para WhatsApp", 14f))
 
-        // 1. Imagen
-        col.addView(titulo("1. Imagen o GIF"))
+        // 1. Imagen, GIF o video
+        col.addView(titulo("1. Imagen, GIF o video"))
         col.addView(fila(boton("Imagen o GIF") { elegirImagen() }, boton("Stickers de WhatsApp") { stickers.abrir() }))
+        col.addView(fila(boton("Video") { elegirVideo() }, boton("🎥 Grabar video") { grabarVideo() }))
         recorte = CropView(this)
         col.addView(recorte, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         col.addView(texto("Pellizca para acercar, arrastra para mover. Doble toque: llenar el cuadro.", 13f).apply { setPadding(0, dp(4), 0, 0) })
         col.addView(fila(boton("Llenar cuadro") { recorte.reiniciar() }, boton("Imagen completa") { recorte.completa() }))
+
+        // controles del clip (solo con video)
+        bloqueVideo = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(0, dp(8), 0, 0) }
+        txtClipInicio = texto("Clip empieza en: 0.0 s", 14f)
+        barraClipInicio = SeekBar(this)
+        txtClipDur = texto("Duración del clip: 0.0 s (máximo 5 s)", 14f)
+        barraClipDur = SeekBar(this)
+        btnEscucharClip = boton("▶ Escuchar clip") { alternarEscuchaClip() }
+        bloqueVideo.addView(txtClipInicio); bloqueVideo.addView(barraClipInicio)
+        bloqueVideo.addView(txtClipDur); bloqueVideo.addView(barraClipDur)
+        bloqueVideo.addView(btnEscucharClip)
+        col.addView(bloqueVideo)
+        barraClipInicio.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, p: Int, deUsuario: Boolean) {
+                if (deUsuario) { clipInicioMs = p * 100L; actualizarTextosClip() }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) { detenerEscucha(); actualizarCuadroVideo() }
+        })
+        barraClipDur.setOnSeekBarChangeListener(cambio { p ->
+            clipDurMs = MIN_AUDIO_MS + p * 100L
+            ajustarBarraClipInicio()
+            ajustarBarraInicio()
+            actualizarTextosClip()
+            actualizarTextosAudio()
+        })
+
         val bBlanco = boton("Blanco") { ponerFondo(Color.WHITE) }
         val bNegro = boton("Negro") { ponerFondo(Color.BLACK) }
         val bColor = boton("Color…") { elegirColor() }
@@ -186,20 +242,32 @@ class MainActivity : Activity() {
 
         // 2. Sonido
         col.addView(titulo("2. Sonido"))
+        val bOriginal = boton("Original") { ponerModo(MODO_ORIGINAL) }
+        val bOtro = boton("Otro sonido") { ponerModo(MODO_OTRO) }
+        val bSin = boton("Sin sonido") { ponerModo(MODO_SIN) }
+        btnModo = listOf(bOriginal, bOtro, bSin)
+        filaModo = fila(bOriginal, bOtro, bSin).apply { visibility = View.GONE }
+        col.addView(filaModo)
+        txtModo = texto("", 13f).apply { visibility = View.GONE; setPadding(0, dp(4), 0, dp(4)) }
+        col.addView(txtModo)
+
+        bloqueSonido = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         btnGrabar = boton("🎤 Grabar") { alternarGrabacion() }
         btnMyInstants = boton("MyInstants") { abrirMyInstants(null) }
-        col.addView(fila(boton("Archivo") { elegirAudio() }, btnGrabar, btnMyInstants))
+        bloqueSonido.addView(fila(boton("Archivo") { elegirAudio() }, btnGrabar, btnMyInstants))
         txtAudio = texto("Sin sonido elegido", 14f).apply { setPadding(0, dp(6), 0, dp(6)) }
-        col.addView(txtAudio)
+        bloqueSonido.addView(txtAudio)
         txtInicio = texto("Empieza en: 0.0 s", 14f)
         barraInicio = SeekBar(this)
         txtDur = texto("Duración: 0.0 s (máximo 10 s)", 14f)
         barraDur = SeekBar(this)
-        col.addView(txtInicio); col.addView(barraInicio)
-        col.addView(txtDur); col.addView(barraDur)
+        bloqueSonido.addView(txtInicio); bloqueSonido.addView(barraInicio)
+        filaDur = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(txtDur); addView(barraDur) }
+        bloqueSonido.addView(filaDur)
         btnEscuchar = boton("▶ Escuchar recorte") { alternarEscucha() }
         btnGuardarSonido = boton("💾 Guardar sonido") { guardarSonido() }
-        col.addView(fila(btnEscuchar, btnGuardarSonido))
+        bloqueSonido.addView(fila(btnEscuchar, btnGuardarSonido))
+        col.addView(bloqueSonido)
         barraInicio.setOnSeekBarChangeListener(cambio { p -> inicioMs = p * 100L; actualizarTextosAudio() })
         barraDur.setOnSeekBarChangeListener(cambio { p ->
             durMs = MIN_AUDIO_MS + p * 100L
@@ -264,6 +332,7 @@ class MainActivity : Activity() {
         when {
             tipo.startsWith("image/") -> cargarImagen(uri)
             tipo.startsWith("audio/") -> cargarAudio(uri)
+            tipo.startsWith("video/") -> cargarVideo(uri)
             else -> aviso("Ese tipo de archivo aún no se puede usar")
         }
     }
@@ -342,6 +411,7 @@ class MainActivity : Activity() {
         tiempoPrevia = 0
         animar.run()
         limpiarResultado()
+        actualizarModoUi()
     }
 
     private fun ponerFondo(c: Int) {
@@ -359,6 +429,171 @@ class MainActivity : Activity() {
             .setItems(nombres) { _, k -> ponerFondo(colores[k]) }
             .show()
     }
+
+    // ---------------- Video ----------------
+
+    private fun elegirVideo() {
+        val i = if (Build.VERSION.SDK_INT >= 33) Intent(MediaStore.ACTION_PICK_IMAGES).setType("video/*")
+        else Intent(Intent.ACTION_GET_CONTENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE)
+        try { startActivityForResult(i, PEDIR_VIDEO) } catch (_: ActivityNotFoundException) {
+            startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE), PEDIR_VIDEO)
+        }
+    }
+
+    /** Abre la cámara; el video queda en Películas/Chachalaca. */
+    private fun grabarVideo() {
+        val valores = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "chachalaca_grabacion_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Chachalaca")
+        }
+        val u = try {
+            contentResolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), valores)
+        } catch (_: Exception) { null }
+        if (u == null) { aviso("No se pudo preparar la grabación"); return }
+        val i = Intent(MediaStore.ACTION_VIDEO_CAPTURE)
+            .putExtra(MediaStore.EXTRA_OUTPUT, u)
+            .putExtra(MediaStore.EXTRA_DURATION_LIMIT, 30)
+            .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        i.clipData = ClipData.newRawUri("", u)
+        uriCamara = u
+        try {
+            startActivityForResult(i, PEDIR_CAMARA)
+        } catch (_: ActivityNotFoundException) {
+            borrar(u); uriCamara = null
+            aviso("No hay app de cámara")
+        }
+    }
+
+    private fun borrar(u: Uri) { try { contentResolver.delete(u, null, null) } catch (_: Exception) {} }
+
+    private fun resultadoCamara(resultCode: Int, data: Intent?) {
+        val u = uriCamara
+        uriCamara = null
+        val devuelta = data?.data
+        if (resultCode != RESULT_OK) { u?.let { borrar(it) }; return }
+        if (devuelta != null && devuelta != u) {
+            u?.let { borrar(it) }
+            cargarVideo(devuelta)
+        } else if (u != null) {
+            cargarVideo(u)
+        }
+    }
+
+    /** Cuadro del video en ese momento, ya girado como se ve. */
+    private fun cuadroDe(uri: Uri, ms: Long, ancho: Int, alto: Int, rot: Int): Bitmap? {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(this, uri)
+            var b = r.getScaledFrameAtTime(ms * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 1024, 1024)
+                ?: r.getFrameAtTime(ms * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: return null
+            if (rot % 180 != 0 && ancho != alto && (b.width > b.height) != (ancho > alto)) {
+                val m = Matrix().apply { postRotate(rot.toFloat()) }
+                b = Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
+            }
+            return b
+        } catch (_: Exception) {
+            return null
+        } finally {
+            r.release()
+        }
+    }
+
+    private fun cargarVideo(uri: Uri) {
+        Thread {
+            try {
+                val r = MediaMetadataRetriever()
+                val ancho: Int; val alto: Int; val rot: Int; val dur: Long; val conAudio: Boolean
+                try {
+                    r.setDataSource(this, uri)
+                    ancho = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    alto = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    conAudio = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+                } finally { r.release() }
+                if (ancho <= 0 || alto <= 0) throw Exception("no parece un video")
+                if (dur < 300) throw Exception("el video es demasiado corto")
+                val vw = if (rot % 180 != 0) alto else ancho
+                val vh = if (rot % 180 != 0) ancho else alto
+                val cuadro = cuadroDe(uri, 0, vw, vh, rot) ?: throw Exception("no se pudo leer el primer cuadro")
+                val f = Fuente.deVideo(uri, cuadro, vw, vh, rot, dur, conAudio)
+                ui.post { ponerVideo(f) }
+            } catch (e: Throwable) {
+                ui.post { aviso("No se pudo abrir el video: ${e.message}") }
+            }
+        }.start()
+    }
+
+    private fun ponerVideo(f: Fuente) {
+        detenerEscucha()
+        clipInicioMs = 0
+        clipDurMs = min(MAX_CLIP_MS, f.duracionMs)
+        modo = if (f.tieneAudio) MODO_ORIGINAL else MODO_SIN
+        ponerFuente(f)
+        barraClipDur.max = max(0, ((clipDurMs - MIN_AUDIO_MS) / 100).toInt())
+        barraClipDur.progress = barraClipDur.max
+        ajustarBarraClipInicio()
+        actualizarTextosClip()
+        ajustarBarraInicio()
+        actualizarTextosAudio()
+    }
+
+    private fun ajustarBarraClipInicio() {
+        val f = fuente ?: return
+        val m = max(0L, (f.duracionMs - clipDurMs) / 100).toInt()
+        barraClipInicio.max = m
+        if (clipInicioMs / 100 > m) clipInicioMs = m * 100L
+        barraClipInicio.progress = (clipInicioMs / 100).toInt()
+    }
+
+    private fun actualizarTextosClip() {
+        val total = fuente?.duracionMs ?: 0
+        txtClipInicio.text = "Clip empieza en: ${segundos(clipInicioMs)} (video de ${segundos(total)})"
+        txtClipDur.text = "Duración del clip: ${segundos(clipDurMs)} (máximo 5 s) → termina en ${segundos(clipInicioMs + clipDurMs)}"
+    }
+
+    private fun actualizarCuadroVideo() {
+        val f = fuente ?: return
+        val u = f.video ?: return
+        val t = clipInicioMs
+        Thread {
+            val b = cuadroDe(u, t, f.ancho, f.alto, f.rotacion)
+            ui.post { if (fuente === f && b != null) recorte.bitmap = b }
+        }.start()
+    }
+
+    private fun ponerModo(m: Int) {
+        detenerEscucha()
+        modo = m
+        actualizarModoUi()
+        ajustarBarraInicio()
+        actualizarTextosAudio()
+        limpiarResultado()
+    }
+
+    private fun actualizarModoUi() {
+        val f = fuente
+        val video = f?.esVideo == true
+        bloqueVideo.visibility = if (video) View.VISIBLE else View.GONE
+        filaModo.visibility = if (video) View.VISIBLE else View.GONE
+        txtModo.visibility = if (video) View.VISIBLE else View.GONE
+        btnModo[MODO_ORIGINAL].isEnabled = f?.tieneAudio == true
+        btnEscucharClip.isEnabled = f?.tieneAudio == true
+        btnModo.forEachIndexed { k, b -> b.alpha = if (k == modo) 1f else 0.55f }
+        bloqueSonido.visibility = if (!video || modo == MODO_OTRO) View.VISIBLE else View.GONE
+        filaDur.visibility = if (video) View.GONE else View.VISIBLE
+        txtModo.text = when {
+            !video -> ""
+            modo == MODO_ORIGINAL -> "Se usa el sonido del mismo video (WhatsApp permite hasta 5 s)."
+            modo == MODO_OTRO -> "Elige el sonido; dura lo mismo que el clip."
+            else -> if (f?.tieneAudio == true) "El sticker no tendrá sonido." else "Este video no tiene sonido; puedes ponerle otro."
+        }
+    }
+
+    /** Duración del recorte de sonido: con video la marca el clip. */
+    private fun durSonido(): Long = if (fuente?.esVideo == true) clipDurMs else durMs
 
     // ---------------- Sonido ----------------
 
@@ -428,29 +663,46 @@ class MainActivity : Activity() {
     }
 
     private fun ajustarBarraInicio() {
-        val m = max(0L, (audioDurMs - durMs) / 100).toInt()
+        val m = max(0L, (audioDurMs - durSonido()) / 100).toInt()
         barraInicio.max = m
         if (inicioMs / 100 > m) inicioMs = m * 100L
         barraInicio.progress = (inicioMs / 100).toInt()
     }
 
     private fun actualizarTextosAudio() {
-        txtInicio.text = "Empieza en: ${segundos(inicioMs)}"
+        txtInicio.text = if (fuente?.esVideo == true)
+            "Empieza en: ${segundos(inicioMs)} → termina en ${segundos(min(audioDurMs, inicioMs + clipDurMs))}"
+        else "Empieza en: ${segundos(inicioMs)}"
         txtDur.text = "Duración: ${segundos(durMs)} (máximo 10 s) → termina en ${segundos(inicioMs + durMs)}"
     }
 
     private fun alternarEscucha() {
-        if (reproductor != null) { detenerEscucha(); return }
         val f = audio ?: return
+        escuchar(btnEscuchar, "▶ Escuchar recorte", inicioMs, durSonido()) { it.setDataSource(f.absolutePath) }
+    }
+
+    private fun alternarEscuchaClip() {
+        val u = fuente?.video ?: return
+        escuchar(btnEscucharClip, "▶ Escuchar clip", clipInicioMs, clipDurMs) { it.setDataSource(this, u) }
+    }
+
+    private fun escuchar(btn: Button, texto: String, ini: Long, dur: Long, preparar: (MediaPlayer) -> Unit) {
+        if (reproductor != null) {
+            val era = btnSonando
+            detenerEscucha()
+            if (era == btn) return
+        }
         try {
             val mp = MediaPlayer()
-            mp.setDataSource(f.absolutePath)
+            preparar(mp)
             mp.prepare()
-            mp.seekTo(inicioMs.toInt())
+            mp.seekTo(ini.toInt())
             mp.start()
             reproductor = mp
-            btnEscuchar.text = "■ Detener"
-            ui.postDelayed(paraEscucha, durMs)
+            btnSonando = btn
+            textoSonando = texto
+            btn.text = "■ Detener"
+            ui.postDelayed(paraEscucha, dur)
         } catch (e: Exception) {
             aviso("No se pudo reproducir: ${e.message}")
             detenerEscucha()
@@ -463,7 +715,8 @@ class MainActivity : Activity() {
         ui.removeCallbacks(paraEscucha)
         reproductor?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
         reproductor = null
-        if (::btnEscuchar.isInitialized) btnEscuchar.text = "▶ Escuchar recorte"
+        btnSonando?.text = textoSonando
+        btnSonando = null
     }
 
     // ---------------- Guardar el sonido en Música ----------------
@@ -474,7 +727,7 @@ class MainActivity : Activity() {
     private fun guardarSonido() {
         val a = audio ?: return
         val opciones = arrayOf(
-            "Solo el recorte (${segundos(inicioMs)} a ${segundos(inicioMs + durMs)}) — recomendado, M4A",
+            "Solo el recorte (${segundos(inicioMs)} a ${segundos(min(audioDurMs, inicioMs + durSonido()))}) — recomendado, M4A",
             "Completo (archivo original, ${segundos(audioDurMs)})"
         )
         AlertDialog.Builder(this).setTitle("Guardar sonido en Música/Chachalaca")
@@ -486,7 +739,7 @@ class MainActivity : Activity() {
     private fun guardarSonido(a: File, recorte: Boolean) {
         val titulo = nombreArchivo(audioTitulo.replace(Regex("\\.(mp3|m4a|mp4|aac|wav|ogg|opus|flac|amr|3gp)$", RegexOption.IGNORE_CASE), ""))
         val ini = inicioMs
-        val dur = durMs
+        val dur = durSonido()
         val d = esperando("Guardando sonido…")
         Thread {
             try {
@@ -690,8 +943,24 @@ class MainActivity : Activity() {
 
     private fun crear() {
         if (creando) return
-        val f = fuente ?: run { aviso("Primero elige una imagen o GIF"); return }
-        val a = audio ?: run { aviso("Primero elige un sonido"); return }
+        val f = fuente ?: run { aviso("Primero elige una imagen, GIF o video"); return }
+        var origen: Origen? = null
+        var audioIni = 0L
+        val dur: Long
+        if (f.esVideo) {
+            dur = clipDurMs
+            when (modo) {
+                MODO_ORIGINAL -> { origen = Origen(uri = f.video); audioIni = clipInicioMs }
+                MODO_OTRO -> {
+                    val a = audio ?: run { aviso("Elige el otro sonido"); return }
+                    origen = Origen(archivo = a); audioIni = inicioMs
+                }
+            }
+        } else {
+            val a = audio ?: run { aviso("Primero elige un sonido"); return }
+            origen = Origen(archivo = a); audioIni = inicioMs
+            dur = durMs
+        }
         detenerEscucha()
         creando = true
         btnCrear.isEnabled = false
@@ -702,13 +971,12 @@ class MainActivity : Activity() {
         txtInstrucciones.visibility = View.GONE
         val enc = Encuadre(recorte.encuadre.zoom, recorte.encuadre.ox, recorte.encuadre.oy)
         val color = fondo
-        val ini = inicioMs
-        val dur = durMs
+        val clipIni = clipInicioMs
         Thread {
             try {
                 val codificador = StickerEncoder(this)
                 val salida = File(cacheDir, "sticker.mp4")
-                val total = codificador.crear(f, enc, color, a, ini, dur, salida) { p ->
+                val total = codificador.crear(f, enc, color, origen, audioIni, dur, clipIni, salida) { p ->
                     ui.post { progreso.progress = (p * 1000).toInt() }
                 }
                 val uri = codificador.guardarEnGaleria(salida)
@@ -755,12 +1023,14 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PEDIR_CAMARA) { resultadoCamara(resultCode, data); return }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
             StickersWhatsApp.PEDIR_CARPETA -> stickers.carpetaElegida(uri)
             PEDIR_IMAGEN -> cargarImagen(uri)
             PEDIR_AUDIO -> cargarAudio(uri)
+            PEDIR_VIDEO -> cargarVideo(uri)
         }
     }
 }
