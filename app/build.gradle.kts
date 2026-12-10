@@ -6,6 +6,8 @@ plugins {
 android {
     namespace = "gonzalo.chachalaca"
     compileSdk = 35
+    // El workflow usa el NDK que ya trae el servidor de GitHub (si no, Gradle baja el suyo).
+    System.getenv("NDK_VERSION")?.takeIf { it.isNotBlank() }?.let { ndkVersion = it }
 
     defaultConfig {
         applicationId = "gonzalo.chachalaca"
@@ -14,7 +16,16 @@ android {
         // El workflow pone el número de compilación.
         val numero = (System.getenv("NUMERO") ?: "1").toInt()
         versionCode = numero
-        versionName = "1.0-$numero"
+        versionName = "1.1-$numero"
+        // Solo 64 bits ARM (el Redmagic); la librería de WebP se compila con el NDK.
+        ndk { abiFilters += "arm64-v8a" }
+    }
+
+    // libwebp (stickers animados de WhatsApp). El workflow descarga su código en app/src/main/cpp/libwebp.
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     buildTypes {
@@ -35,4 +46,3 @@ android {
         abortOnError = false
     }
 }
-
